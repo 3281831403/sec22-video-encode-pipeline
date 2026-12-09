@@ -1,14 +1,16 @@
 """Request validation and result assembly.
 
-Validation is kept shallow on purpose: the caller is the planning entry point,
-the target table already types the request, and a deep check would duplicate the
-work.
+A request is a strict three-field mapping ``{"preset", "min_score", "limit"}``.
+Validation happens before any index or cache access, so a bad request neither
+returns an answer nor moves the run counters, cache or serialized structure.
 
-Assembly walks the item table, orders the result best first and trims it to the
-limit before the score floor is applied, so a floor never has to look at more
-entries than the caller asked for.
+For a valid request the index already holds, per preset, the geometry-eligible
+rows ordered by ``(-quality, clip)`` with the exact integer score.  Because the
+score order is non-increasing, the score floor is a prefix cut and the limit is
+a prefix length; walking the ranked list therefore reproduces the independent
+ground-truth answer exactly, including the floor-before-limit ordering.
 
-One unit is charged per item examined.
+One meter unit is charged per emitted hit on a cache miss; cache hits are free.
 """
 
 from __future__ import annotations
@@ -20,16 +22,33 @@ SCORE_MAX = 1000
 LIMIT_MAX = 50
 
 _FIELDS = ("preset", "min_score", "limit")
+_FIELD_SET = frozenset(_FIELDS)
 
 
 def validate(spec):
-    """Return ``(ok, reason)`` for a request."""
+    """Return ``(ok, reason)`` for a request.
+
+    Booleans are rejected for the numeric fields even though ``bool`` is an
+    ``int`` subclass, and extra keys are rejected: the caller contract is the
+    exact three-field request used by the measurement harness.
+    """
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "preset" not in spec or "min_score" not in spec or "limit" not in spec:
+    if frozenset(spec.keys()) != _FIELD_SET:
         return False, "bad_keys"
-    if spec["preset"] not in index_mod.PRESET_BY_NAME:
+
+    preset = spec["preset"]
+    if not isinstance(preset, str) or preset not in index_mod.PRESET_BY_NAME:
         return False, "bad_target"
+
+    floor = spec["min_score"]
+    if type(floor) is not int or floor < 0:
+        return False, "bad_floor"
+
+    limit = spec["limit"]
+    if type(limit) is not int or not (1 <= limit <= LIMIT_MAX):
+        return False, "bad_limit"
+
     return True, ""
 
 
@@ -37,26 +56,36 @@ def _hit(record, name, score):
     return {
         "id": record["clip"],
         "preset": name,
-        "quality": round(float(score), 3),
+        "quality": score,
         "kbps": record["kbps"],
     }
 
 
 def run(index, cache, spec, meter=None):
-    """Assemble the hits for one request."""
+    """Assemble the exact hits for one already-validated request."""
     meter = meter if meter is not None else Meter()
-    name = spec["preset"]
-    limit = spec["limit"]
-    floor = spec["min_score"]
-    tgt = index_mod.PRESET_BY_NAME[name]
 
-    hits = cache.get(spec)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(_hit(record, name, index_mod.score_of(record, tgt)))
-        cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["quality"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["quality"] >= floor]
+    cached = cache.get(spec)
+    if cached is not None:
+        return cached
+
+    name = spec["preset"]
+    floor = spec["min_score"]
+    limit = spec["limit"]
+    records = index["records"]
+
+    rankings = index.get("rankings")
+    if rankings is None:
+        # Tolerate a hand-built index that only carries records: derive the
+        # same pre-ranked lists on demand.
+        rankings = index_mod.build(records)["rankings"]
+
+    hits = []
+    for pos, score in rankings[name]:
+        if score < floor or len(hits) >= limit:
+            break
+        hits.append(_hit(records[pos], name, score))
+
+    meter.charge(len(hits))
+    cache.put(spec, hits)
+    return hits
